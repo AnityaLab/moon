@@ -119,13 +119,34 @@ impl GitIndex {
         );
         // Only queries for the same module wait for its file to be parsed.
         // Synchronous and asynchronous callers use this same initialization.
-        parsed.get_or_try_init(|| {
-            let index_file = self.home.registry_index_file(name);
-            tracing::debug!(module = %name, path = %index_file.display(), "reading registry index");
-            let file = std::fs::File::open(index_file)
-                .map_err(|error| index_read_error(name, error))?;
-            parse_versions(name, std::io::BufReader::new(file)).map(Arc::new)
-        }).map(Arc::clone)
+        parsed
+            .get_or_try_init(|| {
+                let index_file = self.resolve_index_file(name)?;
+                tracing::debug!(module = %name, path = %index_file.display(), "reading registry index");
+                let file = std::fs::File::open(index_file)
+                    .map_err(|error| index_read_error(name, error))?;
+                parse_versions(name, std::io::BufReader::new(file)).map(Arc::new)
+            })
+            .map(Arc::clone)
+    }
+
+    pub(super) fn resolve_index_file(
+        &self,
+        name: &ModuleName,
+    ) -> anyhow::Result<std::path::PathBuf> {
+        match resolve_exact_index_file(&self.home.registry_index_dir(), name) {
+            Ok(IndexFileLookup::Exact(path)) => Ok(path),
+            Ok(IndexFileLookup::CaseMismatch(canonical)) => Err(anyhow::Error::new(
+                super::RegistryModuleNotFound(name.clone()),
+            )
+            .context(format!(
+                "Module names are case-sensitive. Do you mean `{canonical}`?"
+            ))),
+            Ok(IndexFileLookup::NotFound) => {
+                Err(super::RegistryModuleNotFound(name.clone()).into())
+            }
+            Err(error) => Err(index_read_error(name, error)),
+        }
     }
 
     pub(super) async fn version_info_async(
@@ -182,6 +203,112 @@ impl GitIndex {
             .last_key_value()
             .map(|(version, _)| version.clone()))
     }
+}
+
+enum IndexFileLookup {
+    Exact(std::path::PathBuf),
+    CaseMismatch(ModuleName),
+    NotFound,
+}
+
+fn resolve_exact_index_file(
+    registry_index_dir: &std::path::Path,
+    name: &ModuleName,
+) -> std::io::Result<IndexFileLookup> {
+    if name.username.is_empty() || name.unqual.is_empty() {
+        return Ok(IndexFileLookup::NotFound);
+    }
+    let unqual_segments: Vec<&str> = name.unqual.split('/').collect();
+    if unqual_segments
+        .iter()
+        .any(|segment| segment.is_empty() || *segment == "." || *segment == "..")
+        || name.username.as_str() == "."
+        || name.username.as_str() == ".."
+    {
+        return Ok(IndexFileLookup::NotFound);
+    }
+
+    let mut expected = Vec::with_capacity(unqual_segments.len() + 1);
+    expected.push(name.username.to_string());
+    for segment in &unqual_segments[..unqual_segments.len() - 1] {
+        expected.push((*segment).to_string());
+    }
+    expected.push(format!(
+        "{}.index",
+        unqual_segments[unqual_segments.len() - 1]
+    ));
+
+    let mut current = registry_index_dir.join("user");
+    let mut actual_segments = Vec::with_capacity(expected.len());
+    let mut exact = true;
+
+    for expected_segment in &expected {
+        let entries = match std::fs::read_dir(&current) {
+            Ok(entries) => entries,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(IndexFileLookup::NotFound);
+            }
+            Err(error) => return Err(error),
+        };
+
+        let mut matched_exact = false;
+        let mut case_fallback: Option<String> = None;
+        for entry in entries {
+            let entry = entry?;
+            let file_name = entry.file_name();
+            if file_name == std::ffi::OsStr::new(expected_segment) {
+                matched_exact = true;
+                break;
+            }
+            if case_fallback.is_none()
+                && let Some(candidate) = file_name.to_str()
+                && candidate.eq_ignore_ascii_case(expected_segment)
+            {
+                case_fallback = Some(candidate.to_string());
+            }
+        }
+
+        if matched_exact {
+            current.push(expected_segment);
+            actual_segments.push(expected_segment.clone());
+        } else if let Some(candidate) = case_fallback {
+            exact = false;
+            current.push(&candidate);
+            actual_segments.push(candidate);
+        } else {
+            return Ok(IndexFileLookup::NotFound);
+        }
+    }
+
+    if exact {
+        return Ok(IndexFileLookup::Exact(current));
+    }
+
+    let last = actual_segments.last().expect("non-empty index path");
+    let Some(stripped_last) = last
+        .len()
+        .checked_sub(".index".len())
+        .filter(|&prefix_len| last[prefix_len..].eq_ignore_ascii_case(".index"))
+        .map(|prefix_len| &last[..prefix_len])
+    else {
+        return Ok(IndexFileLookup::NotFound);
+    };
+    let mut canonical_unqual = String::new();
+    for segment in &actual_segments[1..actual_segments.len() - 1] {
+        canonical_unqual.push_str(segment);
+        canonical_unqual.push('/');
+    }
+    canonical_unqual.push_str(stripped_last);
+
+    Ok(IndexFileLookup::CaseMismatch(ModuleName {
+        username: actual_segments[0].as_str().into(),
+        unqual: canonical_unqual.into(),
+    }))
 }
 
 fn index_read_error(name: &ModuleName, error: std::io::Error) -> anyhow::Error {
@@ -322,6 +449,113 @@ mod tests {
                 .map(|entry| entry.message)
                 .collect::<Vec<_>>(),
             ["Registry update already completed by another process"]
+        );
+    }
+
+    #[test]
+    fn rejects_module_name_with_mismatched_case_and_suggests_canonical() {
+        let root = tempfile::tempdir().unwrap();
+        let home = MoonHomeLayout::new(root.path().to_owned());
+        let canonical: ModuleName = "TheWaWaR/clap".into();
+        let version = Version::new(0, 2, 6);
+        let path = home.registry_index_file(&canonical);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"version":"0.2.6","deps":{},"checksum":"abc123"}"#,
+        )
+        .unwrap();
+
+        let index = GitIndex::new(home);
+        assert_eq!(
+            index.cached_latest_version(&canonical).unwrap(),
+            Some(version.clone())
+        );
+
+        for wrong_name in ["TheWawaR/clap", "thewawar/clap", "TheWaWaR/CLAP"] {
+            let wrong: ModuleName = wrong_name.into();
+            assert_eq!(
+                index.cached_latest_version(&wrong).unwrap(),
+                None,
+                "wrong-case lookup `{wrong}` must not resolve cached latest version"
+            );
+            let err = index
+                .version_info(&wrong, &version)
+                .expect_err("wrong-case version_info must fail");
+            assert!(
+                err.is::<crate::registry::RegistryModuleNotFound>(),
+                "expected RegistryModuleNotFound for `{wrong}`, got: {err:#}"
+            );
+            let rendered = format!("{err:#}");
+            assert!(
+                rendered.contains("case-sensitive") && rendered.contains("TheWaWaR/clap"),
+                "expected case-sensitivity hint for `{wrong}`, got: {rendered}"
+            );
+
+            let checksum_err = index
+                .source_archive_checksum(&wrong, &version)
+                .expect_err("wrong-case checksum lookup must fail");
+            assert!(checksum_err.is::<crate::registry::RegistryModuleNotFound>());
+        }
+    }
+
+    #[test]
+    fn rejects_mismatched_case_in_versioned_module_path() {
+        let root = tempfile::tempdir().unwrap();
+        let home = MoonHomeLayout::new(root.path().to_owned());
+        let canonical: ModuleName = "TheWaWaR/Clap/v2".into();
+        let version = Version::new(2, 0, 0);
+        let path = home.registry_index_file(&canonical);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"version":"2.0.0","deps":{},"checksum":"def456"}"#,
+        )
+        .unwrap();
+
+        let index = GitIndex::new(home);
+        assert_eq!(
+            index.cached_latest_version(&canonical).unwrap(),
+            Some(version.clone())
+        );
+
+        for wrong_name in ["TheWaWaR/clap/v2", "thewawar/Clap/v2", "TheWaWaR/Clap/V2"] {
+            let wrong: ModuleName = wrong_name.into();
+            let err = index
+                .version_info(&wrong, &version)
+                .expect_err("wrong-case versioned module lookup must fail");
+            assert!(err.is::<crate::registry::RegistryModuleNotFound>());
+            let rendered = format!("{err:#}");
+            assert!(
+                rendered.contains("TheWaWaR/Clap/v2"),
+                "expected canonical suggestion for `{wrong}`, got: {rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_module_without_case_match_has_no_case_hint() {
+        let root = tempfile::tempdir().unwrap();
+        let home = MoonHomeLayout::new(root.path().to_owned());
+        let canonical: ModuleName = "TheWaWaR/clap".into();
+        let path = home.registry_index_file(&canonical);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"version":"0.2.6","deps":{},"checksum":"abc123"}"#,
+        )
+        .unwrap();
+
+        let index = GitIndex::new(home);
+        let missing: ModuleName = "nobody/nonexistent".into();
+        let err = index
+            .version_info(&missing, &Version::new(0, 1, 0))
+            .expect_err("missing module must fail");
+        assert!(err.is::<crate::registry::RegistryModuleNotFound>());
+        let rendered = format!("{err:#}");
+        assert!(
+            !rendered.contains("Do you mean"),
+            "unexpected suggestion for unrelated missing module: {rendered}"
         );
     }
 }

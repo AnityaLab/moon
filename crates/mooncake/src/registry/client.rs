@@ -821,12 +821,14 @@ impl RegistryClient {
             // Metadata access may use a synchronous entry point. Resolve the
             // access policy before entering the download runtime.
             let restricted = match &self.metadata {
-                MetadataBackend::Git(_) => {
-                    if !self.home.registry_index_file(name).exists() {
-                        bail!("Module {name}@{version} not found");
+                MetadataBackend::Git(git) => match git.resolve_index_file(name) {
+                    Ok(_) => false,
+                    Err(error) if error.is::<super::RegistryModuleNotFound>() => {
+                        return Err(error)
+                            .with_context(|| format!("Module {name}@{version} not found"));
                     }
-                    false
-                }
+                    Err(error) => return Err(error),
+                },
                 MetadataBackend::Http(http) => {
                     http.is_restricted(name, version, self.frozen_dependencies)?
                 }
